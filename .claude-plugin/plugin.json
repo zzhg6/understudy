@@ -1,0 +1,24 @@
+{
+  "name": "spillover",
+  "version": "0.1.0",
+  "description": "Your Claude Code usage decides what gets handed to Gemini (Antigravity CLI). Fast direct quota reads, tiered delegation, weekly background model refresh.",
+  "author": {
+    "name": "zzhg6"
+  },
+  "homepage": "https://github.com/zzhg6/spillover",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "gemini",
+    "delegation",
+    "quota",
+    "usage"
+  ],
+  "network": {
+    "hosts": [
+      "api.anthropic.com",
+      "daily-cloudcode-pa.googleapis.com"
+    ]
+  }
+}

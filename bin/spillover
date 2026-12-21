@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""spillover: let your Claude Code usage decide what gets handed to Gemini (agy).
+
+  spillover route [KIND]          one line: Claude tier, agy pool, model to use
+  spillover usage [--fresh]       both quotas as JSON
+  spillover run KIND [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-
+  spillover status                quotas, routing, learned cost per model
+  spillover refresh [--force]     weekly model check (run by the scheduler)
+  spillover schedule on|off       install/remove the background refresh job
+"""
+import base64, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time
+import urllib.error, urllib.request
+
+HOME = os.path.expanduser(os.environ.get("SPILLOVER_HOME", "~/.spillover"))
+HERE = os.path.dirname(os.path.realpath(__file__))
+KINDS = ("code", "plan", "shell", "longctx", "bulk", "review", "media")
+READONLY = ("longctx", "review", "media")
+TTL = {"claude": 180, "agy": 120}
+MIN_LEFT = {"5h": 0.20, "weekly": 0.05}
+TIERS = [  # (max Claude 5h used %, what to delegate)
+    (30, "only large well-defined tasks (many files/steps), reading too big to grep, media, 2nd-opinion reviews"),
+    (50, "those + medium scoped tasks with a done-check"),
+    (75, "those + any scoped coding and codebase search; you plan and review"),
+    (101, "everything except decisions and final review"),
+]
+DEFAULT_ROUTING = {
+    "gemini": {"code": "gemini-4-neon-high", "plan": "gemini-pro-orchestrator-neon",
+               "shell": "gemini-4-carbon-high", "longctx": "gemini-4-neon-high",
+               "bulk": "gemini-helium-medium", "review": "gemini-4-neon-high",
+               "media": "gemini-helium-medium"},
+    "3p": {"code": "claude-opus-5-5-high", "plan": "claude-opus-5-5-high",
+           "shell": "claude-opus-5-5-high", "longctx": "claude-sonnet-5-5-high",
+           "bulk": "claude-sonnet-5-5-medium", "review": "claude-opus-5-5-high", "media": None},
+}
+
+
+# ---------- small helpers ----------
+def path(*p):
+    return os.path.join(HOME, *p)
+
+
+def load(p, default=None):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(p, obj):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, p)
+
+
+def sh(cmd, timeout=30, cwd=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                           stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+def http(url, headers, data=None, timeout=8):
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def keychain(service, account=None):
+    if sys.platform != "darwin":
+        return None
+    cmd = ["security", "find-generic-password", "-s", service] + (["-a", account] if account else []) + ["-w"]
+    rc, out, _ = sh(cmd, timeout=5)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def iso(ts):
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+    return str(ts)
+
+
+# ---------- Claude usage (same source as ccstatusline / CodexBar) ----------
+def claude_token():
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+    services = ["Claude Code-credentials"]
+    if cfg:
+        services.insert(0, "Claude Code-credentials-" + hashlib.sha256(cfg.encode()).hexdigest()[:8])
+    blobs = [keychain(s) for s in services]
+    cred_file = os.path.join(cfg or os.path.expanduser("~/.claude"), ".credentials.json")
+    if os.path.exists(cred_file):
+        with open(cred_file) as fh:
+            blobs.append(fh.read())
+    for b in blobs:
+        try:
+            o = json.loads(b or "").get("claudeAiOauth") or {}
+        except ValueError:
+            continue
+        if o.get("accessToken"):
+            exp = o.get("expiresAt")
+            if exp and exp / 1000 < time.time():
+                return None, "token expired (Claude Code refreshes it when it runs)"
+            return o["accessToken"], None
+    return None, "no Claude Code OAuth token found"
+
+
+def parse_claude(d):
+    """Accept both the bucket format and the newer limits[] format."""
+    out = {}
+    for key, kind in (("five_hour", "session"), ("seven_day", "weekly_all")):
+        b = d.get(key) or {}
+        used, reset = b.get("utilization"), b.get("resets_at")
+        if used is None:
+            for l in d.get("limits") or []:
+                if l.get("kind") == kind:
+                    used, reset = l.get("percent"), l.get("resets_at")
+        if used is not None:
+            out["5h" if key == "five_hour" else "weekly"] = {"used": round(float(used), 1), "resets": iso(reset)}
+    return out
+
+
+def fetch_claude():
+    if os.environ.get("SPILLOVER_CLAUDE_5H"):  # manual override / tests
+        return {"5h": {"used": float(os.environ["SPILLOVER_CLAUDE_5H"]), "resets": None}, "src": "env"}
+    if os.environ.get("SPILLOVER_OFFICIAL"):
+        return {"err": "SPILLOVER_OFFICIAL set: Claude endpoint disabled"}
+    tok, err = claude_token()
+    if not tok:
+        return {"err": err}
+    try:
+        d = http("https://api.anthropic.com/api/oauth/usage",
+                 {"Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20",
+                  "Accept": "application/json", "User-Agent": "spillover/0.1"})
+    except urllib.error.HTTPError as e:
+        retry = int(e.headers.get("Retry-After") or 300) if e.code == 429 else 60
+        return {"err": "HTTP %d" % e.code, "backoff_until": time.time() + retry}
+    except Exception as e:  # network down, timeout
+        return {"err": type(e).__name__, "backoff_until": time.time() + 60}
+    r = parse_claude(d)
+    r["src"] = "oauth"
+    return r
+
+
+# ---------- agy usage ----------
+def agy_bin():
+    return shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
+
+
+def agy_version(cache):
+    b = agy_bin()
+    try:
+        m = os.path.getmtime(b)
+    except OSError:
+        return None
+    if cache.get("agy_ver_mtime") != m:
+        rc, out, _ = sh([b, "--version"], timeout=10)
+        cache["agy_ver"], cache["agy_ver_mtime"] = (out.strip() if rc == 0 else "1.5.25"), m
+    return cache["agy_ver"]
+
+
+def parse_agy_buckets(buckets):
+    """buckets: list of (group_name, window, remaining_fraction, reset)."""
+    out = {}
+    for group, window, frac, reset in buckets:
+        pool = "gemini" if "gemini" in (group or "").lower() else "3p"
+        w = "5h" if "5" in (window or "") else "weekly"
+        out.setdefault(pool, {})[w] = {"left": round(float(frac if frac is not None else 1), 4), "resets": reset or None}
+    return out
+
+
+def agy_direct(cache):
+    """Same RPC `agy usage` makes, using agy's own Keychain token. ~0.3s vs ~3s."""
+    blob = keychain("gemini", "antigravity")
+    if not blob:
+        return None, "no agy token in Keychain"
+    try:
+        raw = blob.split(":", 1)[1] if blob.startswith("go-keyring-base64:") else blob
+        tok = json.loads(base64.b64decode(raw))["token"]
+    except (ValueError, KeyError, IndexError):
+        return None, "unreadable agy token"
+    exp = tok.get("expiry", "")
+    if exp and exp[:19] < time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 60)):
+        return None, "agy token expired"
+    try:
+        with open(os.path.expanduser("~/.gemini/antigravity-cli/cache/default_project_id.txt")) as f:
+            proj = f.read().strip()
+    except OSError:
+        return None, "no agy project id"
+    arch = {"x86_64": "amd64"}.get(platform.machine(), platform.machine())
+    ua = "antigravity/cli/%s (aidev_client; os_type=%s; arch=%s)" % (agy_version(cache), sys.platform, arch)
+    try:
+        d = http("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                 {"Authorization": "Bearer " + tok["access_token"], "Content-Type": "application/json",
+                  "User-Agent": ua}, data=json.dumps({"project": proj}).encode())
+    except Exception as e:
+        return None, "agy RPC failed: %s" % type(e).__name__
+    r = parse_agy_buckets([(g.get("displayName"), b.get("window") or b.get("bucketId"), b.get("remainingFraction"), b.get("resetTime"))
+                           for g in d.get("groups", []) for b in g.get("buckets", [])])
+    return (r, None) if "gemini" in r else (None, "agy RPC returned no Gemini group")
+
+
+def agy_cli():
+    rc, out, err = sh([agy_bin(), "usage", "--json"], timeout=30)
+    try:
+        groups = json.loads(out)["command"]["data"]["groups"]
+    except (ValueError, KeyError, TypeError):
+        return None, "agy usage failed: %s" % (err.strip()[:120] or "rc=%d" % rc)
+    return parse_agy_buckets([(g.get("name"), b.get("window"), b.get("remaining_fraction"), b.get("reset_time"))
+                              for g in groups for b in g.get("buckets", [])]), None
+
+
+def fetch_agy(cache):
+    r, err = (None, "official mode") if os.environ.get("SPILLOVER_OFFICIAL") else agy_direct(cache)
+    src = "rpc"
+    if r is None:  # expired token etc.: the official CLI also refreshes the token for next time
+        r, err2 = agy_cli()
+        src = "cli"
+        if r is None:
+            return {"err": "%s; %s" % (err, err2)}
+    r["src"] = src
+    return r
+
+
+def usage(fresh=False, only=None):
+    cache = load(path("cache.json"), {})
+    now, changed = time.time(), False
+    fns = {"claude": fetch_claude, "agy": lambda: fetch_agy(cache)}
+    def is_due(n):
+        c = cache.get(n) or {}
+        if n == "claude" and os.environ.get("SPILLOVER_CLAUDE_5H"):
+            return True
+        if (only and n not in only) or c.get("backoff_until", 0) > now:
+            return False  # never hammer an endpoint that told us to back off
+        return fresh or now - c.get("at", 0) > TTL[n] or "err" in c
+    due = [n for n in fns if is_due(n)]
+    if len(due) == 2:  # both stale: fetch in parallel (~0.5s instead of ~1s)
+        import threading
+        got = {}
+        ts = [threading.Thread(target=lambda n=n: got.__setitem__(n, fns[n]())) for n in due]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        fns = {n: (lambda n=n: got[n]) for n in fns}
+    for name in due:
+        c, new = cache.get(name) or {}, fns[name]()
+        if "err" in new and "err" not in c and c:  # keep last good reading, mark it stale
+            c.update(stale=True, backoff_until=new.get("backoff_until", now + 60), last_err=new["err"])
+        else:
+            c = dict(new, at=now)
+        cache[name], changed = c, True
+    if changed:
+        save(path("cache.json"), cache)
+    return cache
+
+
+# ---------- routing ----------
+def routing():
+    r = json.loads(json.dumps(DEFAULT_ROUTING))
+    for pool, slots in (load(path("routing.json"), {}) or {}).items():
+        r.setdefault(pool, {}).update(slots)
+    return r
+
+
+def tier(used):
+    if used is None:
+        return 0
+    for i, (lim, _) in enumerate(TIERS):
+        if used < lim:
+            return i
+    return len(TIERS) - 1
+
+
+def pool_ok(p):
+    return bool(p) and all((p.get(w) or {}).get("left", 0) >= m for w, m in MIN_LEFT.items())
+
+
+def choose_pool(agy, kind=None, rt=None):
+    rt = rt or routing()
+    for pool in ("gemini", "3p"):
+        if pool_ok(agy.get(pool)) and (kind is None or rt.get(pool, {}).get(kind)):
+            return pool
+    return None
+
+
+def pct(x):
+    return "?" if x is None else "%d%%" % round(x)
+
+
+def route_line(u, kind=None):
+    c, a = u.get("claude") or {}, u.get("agy") or {}
+    used = (c.get("5h") or {}).get("used")
+    t = tier(used)
+    pool = choose_pool(a, kind)
+    g = lambda p: pct(100 * ((a.get(p) or {}).get("5h") or {}).get("left", 0)) if a.get(p) else "?"
+    head = "claude5h=%s%s tier=%d | agy gemini5h=%s 3p5h=%s left" % (
+        pct(used), "(stale)" if c.get("stale") else "", t, g("gemini"), g("3p"))
+    if pool is None:
+        return head + " | KEEP: agy quota low or unreadable%s" % (" (%s)" % a["err"] if a.get("err") else "")
+    rt = routing()[pool]
+    model = rt.get(kind) if kind else " ".join("%s:%s" % (k, v.replace("gemini-", "").replace("claude-", "")) for k, v in rt.items() if v)
+    note = " (claude usage unknown: %s)" % c["err"] if used is None and c.get("err") else ""
+    return "%s | delegate: %s | pool=%s %s%s" % (head, TIERS[t][1], pool, model, note)
+
+
+# ---------- run ----------
+PREAMBLE = ("You are a delegated worker for another coding agent. Work only inside {dir}. "
+            "Do not install global packages, push, or touch anything outside it. "
+            "{ro}Finish with a concise summary (max 150 words): what you did, files touched, how you verified it.\n\nTASK:\n")
+
+
+def snapshot(d):
+    if os.path.isdir(os.path.join(d, ".git")) or sh(["git", "-C", d, "rev-parse"], 5)[0] == 0:
+        rc, out, _ = sh(["git", "-C", d, "status", "--porcelain", "-uall"], 30)
+        return ("git", set(out.splitlines()))
+    seen, n = {}, 0
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if x not in (".git", "node_modules", ".venv", "venv", "__pycache__")]
+        for f in files:
+            p = os.path.join(root, f)
+            try:
+                seen[os.path.relpath(p, d)] = os.path.getmtime(p)
+            except OSError:
+                pass
+            n += 1
+            if n > 20000:
+                return ("walk", seen)
+    return ("walk", seen)
+
+
+def changed_files(before, after, d):
+    if before[0] == "git":
+        return sorted({l[3:] for l in after[1] - before[1]}), sh(["git", "-C", d, "diff", "--stat"], 30)[1].strip().splitlines()[-1:]
+    b, a = before[1], after[1]
+    return sorted(k for k in a if b.get(k) != a[k]) + sorted("D " + k for k in b if k not in a), []
+
+
+def run(kind, prompt, d, model=None, timeout=1800, check=None):
+    if kind not in KINDS:
+        sys.exit("kind must be one of: " + " ".join(KINDS))
+    d = os.path.realpath(d)
+    u = usage(fresh=True, only=("agy",))
+    pool = choose_pool(u.get("agy") or {}, kind)
+    if not model and pool is None:
+        print(json.dumps({"ok": False, "error": "quota gate: agy pools low; do it yourself", "route": route_line(u, kind)}))
+        return 3
+    model = model or routing()[pool][kind]
+    pool = pool or ("3p" if model.startswith("claude") else "gemini")
+    before_left = (((u.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
+    ro = "Do NOT modify any files; this is a read-only task. " if kind in READONLY else ""
+    snap = snapshot(d)
+    t0 = time.time()
+    cmd = [agy_bin(), "-p", PREAMBLE.format(dir=d, ro=ro) + prompt, "--output-format", "json",
+           "--model", model, "--print-timeout", "%ds" % timeout]
+    rc, out, err = sh(cmd, timeout=timeout + 60, cwd=d)
+    secs = round(time.time() - t0, 1)
+    try:
+        res = json.loads(out)
+    except ValueError:
+        res = {"status": "ERROR", "response": (out or err)[-2000:]}
+    files, stat = changed_files(snap, snapshot(d), d)
+    chk = None
+    if check:  # run the done-check here so the caller doesn't spend turns on it
+        crc, cout, cerr = sh(["/bin/sh", "-c", check], timeout=600, cwd=d)
+        chk = {"cmd": check, "exit": crc, "tail": "\n".join((cout + cerr).strip().splitlines()[-5:])}
+    after = usage(fresh=True, only=("agy",))
+    after_left = (((after.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
+    quota_pp = round(100 * (before_left - after_left), 2) if before_left is not None and after_left is not None else None
+    rid = time.strftime("%Y%m%d-%H%M%S")
+    rec = {"id": rid, "kind": kind, "model": model, "pool": pool, "dir": d, "secs": secs,
+           "ok": res.get("status") == "SUCCESS" and rc == 0, "tokens": (res.get("usage") or {}).get("total_tokens"),
+           "quota_pp": quota_pp, "conversation_id": res.get("conversation_id"), "changed": files[:50], "check": chk}
+    save(path("runs", rid + ".json"), dict(rec, prompt=prompt, response=res.get("response"), stderr=err[-4000:]))
+    with open(path("log.jsonl"), "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    resp = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"\1", res.get("response") or "")  # drop long file:// links
+    brief = dict(rec, diffstat=" ".join(stat), response=resp[:2500] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > 2500 else ""))
+    brief.pop("dir")
+    print(json.dumps(brief))
+    return 0 if rec["ok"] and (chk is None or chk["exit"] == 0) else 1
+
+
+# ---------- refresh (weekly, background) ----------
+EVAL_TASK = ("Create durations.py with parse_duration(s: str) -> int converting strings like '1h30m', '45s', "
+             "'2d4h5m6s', '1w', '1h 30m' (units w,d,h,m,s; each at most once, descending order; optional spaces "
+             "between components) into seconds. Raise ValueError for empty strings, unknown units, repeated or "
+             "out-of-order units, negative numbers or garbage. Do not write tests. Reply 'done'.")
+EVAL_OK = {"1h30m": 5400, "45s": 45, "2d4h5m6s": 187506, "1w": 604800, "1h 30m": 5400, "10m": 600}
+EVAL_BAD = ["", "   ", "1x", "1h1h", "1m1h", "-5s", "abc", "1.5h", "h", "1h30", "1H", "+5s", "s5"]
+
+
+def grade(d):
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("durations", os.path.join(d, "durations.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+    except Exception:
+        return 0.0
+    score = 0
+    for k, v in EVAL_OK.items():
+        try:
+            score += m.parse_duration(k) == v
+        except Exception:
+            pass
+    for k in EVAL_BAD:
+        try:
+            m.parse_duration(k)
+        except ValueError:
+            score += 1
+        except Exception:
+            pass
+    return round(score / float(len(EVAL_OK) + len(EVAL_BAD)), 2)
+
+
+def eval_model(model):
+    d = tempfile.mkdtemp(prefix="spillover-eval-")
+    before = (usage(fresh=True, only=("agy",)).get("agy") or {})
+    pool = "3p" if model.startswith("claude") else "gemini"
+    t0 = time.time()
+    rc, out, _ = sh([agy_bin(), "-p", EVAL_TASK, "--output-format", "json", "--model", model,
+                     "--print-timeout", "600s"], timeout=660, cwd=d)
+    secs = round(time.time() - t0, 1)
+    after = (usage(fresh=True, only=("agy",)).get("agy") or {})
+    try:
+        tokens = json.loads(out).get("usage", {}).get("total_tokens")
+    except ValueError:
+        tokens = None
+    b, a = [((x.get(pool) or {}).get("5h") or {}).get("left") for x in (before, after)]
+    r = {"score": grade(d), "secs": secs, "tokens": tokens, "date": time.strftime("%Y-%m-%d"),
+         "quota_pp": round(100 * (b - a), 2) if None not in (a, b) else None}
+    shutil.rmtree(d, ignore_errors=True)
+    return r
+
+
+def base(model):
+    return re.sub(r"-(low|medium|high|xhigh|max)$", "", model or "")
+
+
+def refresh(force=False):
+    st = load(path("models.json"), {"seen": [], "evals": {}, "last": 0})
+    if not force and time.time() - st.get("last", 0) < 6.5 * 86400:
+        return 0
+    log = lambda m: print(time.strftime("%Y-%m-%d %H:%M ") + m, flush=True)
+    a = usage(fresh=True, only=("agy",)).get("agy") or {}
+    if ((a.get("gemini") or {}).get("5h") or {}).get("left", 0) < 0.5:
+        log("skip: Gemini 5h quota under 50%, will retry tomorrow")
+        return 0
+    rc, out, _ = sh([agy_bin(), "models"], timeout=60)
+    models = [l.split("\t")[0].strip() for l in out.splitlines() if "\t" in l]
+    if rc != 0 or not models:
+        log("skip: agy models failed")
+        return 1
+    rt, over, changes = routing(), load(path("routing.json"), {}) or {}, []
+    # 1) a routed model disappeared: same family at the same effort, else high, else any
+    for pool, slots in rt.items():
+        for kind, m in slots.items():
+            if m and m not in models:
+                fam = [x for x in models if base(x) == base(m)]
+                eff = m[len(base(m)):]
+                new = next((x for x in fam if x.endswith(eff)), None) or next((x for x in fam if x.endswith("-high")), None) or (fam[0] if fam else None)
+                if new:
+                    over.setdefault(pool, {})[kind] = new
+                    changes.append("%s/%s: %s -> %s (removed)" % (pool, kind, m, new))
+                else:
+                    changes.append("%s/%s: %s removed, no same-family replacement; check manually" % (pool, kind, m))
+    # 2) new Gemini families: eval at medium (or the only variant); auto-adopt for bulk if as good and faster
+    seen = set(st.get("seen") or [])
+    new_fams = sorted({base(m) for m in models if m not in seen and m.startswith("gemini") and base(m) not in {base(x) for x in seen}})
+    if seen:  # first run just records what exists
+        bulk = rt["gemini"]["bulk"]
+        if bulk not in st["evals"]:
+            st["evals"][bulk] = eval_model(bulk)
+        for fam in new_fams:
+            cand = next((m for m in models if m in (fam + "-medium", fam)), None)
+            if not cand:
+                continue
+            st["evals"][cand] = e = eval_model(cand)
+            cur = st["evals"][bulk]
+            if e["score"] >= max(cur["score"], 0.9) and e["secs"] < cur["secs"] and (e["quota_pp"] or 0) <= (cur["quota_pp"] or 99):
+                over.setdefault("gemini", {})["bulk"] = cand
+                changes.append("gemini/bulk: %s -> %s (eval %.2f in %ss vs %.2f in %ss)" % (bulk, cand, e["score"], e["secs"], cur["score"], cur["secs"]))
+            else:
+                changes.append("new model %s: eval %.2f in %ss, kept %s" % (cand, e["score"], e["secs"], bulk))
+    st.update(seen=sorted(set(models)), last=time.time())
+    save(path("models.json"), st)
+    if over:
+        save(path("routing.json"), over)
+    for c in changes:
+        log(c)
+        with open(path("changes.log"), "a") as f:
+            f.write(time.strftime("%Y-%m-%d ") + c + "\n")
+    log("refresh ok: %d models, %d changes" % (len(models), len(changes)))
+    return 0
+
+
+# ---------- schedule ----------
+LABEL = "dev.spillover.refresh"
+PLIST = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
+
+
+def schedule(on):
+    if sys.platform != "darwin":
+        print("Add to crontab (crontab -e):\n17 4 * * * %s refresh >> %s 2>&1" % (os.path.realpath(__file__), path("refresh.log")))
+        return 0
+    sh(["launchctl", "unload", PLIST])
+    if not on:
+        if os.path.exists(PLIST):
+            os.remove(PLIST)
+        print("background refresh off")
+        return 0
+    os.makedirs(path("bin"), exist_ok=True)
+    stable = path("bin", "spillover")  # survives plugin updates; re-synced on every call
+    shutil.copy2(os.path.realpath(__file__), stable)
+    envpath = ":".join([os.path.dirname(agy_bin()), "/usr/bin", "/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"])
+    plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>{prog}</string><string>refresh</string></array>
+<key>StartInterval</key><integer>86400</integer>
+<key>ProcessType</key><string>Background</string>
+<key>LowPriorityIO</key><true/>
+<key>Nice</key><integer>10</integer>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{envpath}</string><key>SPILLOVER_HOME</key><string>{home}</string></dict>
+<key>StandardOutPath</key><string>{logf}</string><key>StandardErrorPath</key><string>{logf}</string>
+</dict></plist>
+""".format(label=LABEL, prog=stable, envpath=envpath, home=HOME, logf=path("refresh.log"))
+    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+    with open(PLIST, "w") as f:
+        f.write(plist)
+    rc, _, err = sh(["launchctl", "load", PLIST])
+    print("background refresh on: daily check, re-evaluates models weekly (low priority). log: %s" % path("refresh.log") if rc == 0 else "launchctl failed: " + err)
+    return rc
+
+
+def sync_stable_copy():
+    stable, me = path("bin", "spillover"), os.path.realpath(__file__)
+    if os.path.exists(stable) and stable != me:
+        try:
+            if os.path.getsize(stable) != os.path.getsize(me) or os.path.getmtime(stable) < os.path.getmtime(me):
+                shutil.copy2(me, stable)
+        except OSError:
+            pass
+
+
+# ---------- status ----------
+def status():
+    u = usage()
+    print(route_line(u))
+    runs = [json.loads(l) for l in open(path("log.jsonl"))] if os.path.exists(path("log.jsonl")) else []
+    by = {}
+    for r in runs:
+        if r.get("quota_pp") is not None:
+            by.setdefault(r["model"], []).append(r)
+    for m, rs in sorted(by.items()):
+        print("  %-30s runs=%-3d avg %.2f pp of 5h, %.0fs" % (m, len(rs), sum(r["quota_pp"] for r in rs) / len(rs), sum(r["secs"] for r in rs) / len(rs)))
+    st = load(path("models.json"), {})
+    if st.get("last"):
+        print("  last model refresh: %s; scheduler %s" % (time.strftime("%Y-%m-%d", time.localtime(st["last"])), "on" if os.path.exists(PLIST) else "off"))
+    if os.path.exists(path("changes.log")):
+        for l in open(path("changes.log")).read().splitlines()[-3:]:
+            print("  change: " + l)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    os.makedirs(HOME, exist_ok=True)
+    sync_stable_copy()
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "usage":
+        u = usage(fresh="--fresh" in rest)
+        print(json.dumps({k: u.get(k) for k in ("claude", "agy")}))
+        return 0
+    if cmd == "route":
+        print(route_line(usage(fresh="--fresh" in rest), next((a for a in rest if a in KINDS), None)))
+        return 0
+    if cmd == "run":
+        opts, words, i = {"--dir": os.getcwd(), "--model": None, "--timeout": "1800", "--check": None}, [], 1
+        if not rest:
+            sys.exit("usage: spillover run KIND [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-")
+        while i < len(rest):
+            if rest[i] in opts and i + 1 < len(rest):
+                opts[rest[i]] = rest[i + 1]
+                i += 2
+            else:
+                words.append(rest[i])
+                i += 1
+        prompt = sys.stdin.read() if words == ["-"] else " ".join(words)
+        if not prompt.strip():
+            sys.exit("empty prompt")
+        return run(rest[0], prompt, opts["--dir"], opts["--model"], int(opts["--timeout"]), opts["--check"])
+    if cmd == "status":
+        return status()
+    if cmd == "refresh":
+        return refresh(force="--force" in rest)
+    if cmd == "schedule" and rest and rest[0] in ("on", "off"):
+        return schedule(rest[0] == "on")
+    print(__doc__.strip())
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

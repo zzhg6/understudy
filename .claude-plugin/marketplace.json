@@ -1,0 +1,14 @@
+{
+  "name": "spillover",
+  "owner": {
+    "name": "zzhg6"
+  },
+  "plugins": [
+    {
+      "name": "spillover",
+      "source": "./",
+      "description": "Your Claude Code usage decides what gets handed to Gemini (Antigravity CLI)."
+    }
+  ],
+  "description": "spillover: quota-aware delegation from Claude Code to the Antigravity CLI."
+}
