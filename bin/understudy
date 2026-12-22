@@ -253,9 +253,9 @@ def usage(fresh=False, only=None):
             c.update(stale=True, backoff_until=new.get("backoff_until", now + 60), last_err=new["err"])
         else:
             c = dict(new, at=now)
-        cache[name], changed = c, True
-    if changed:
-        save(path("cache.json"), cache)
+        cache[name], changed = c, changed or new.get("src") != "env"
+    if changed:  # env overrides are per-call: never persist them
+        save(path("cache.json"), {k: v for k, v in cache.items() if not (isinstance(v, dict) and v.get("src") == "env")})
     return cache
 
 

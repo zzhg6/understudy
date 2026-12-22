@@ -76,6 +76,7 @@ class SizeGate(unittest.TestCase):
     def test_s_refused_below_75(self):
         rc, out = self._run(60)
         self.assertEqual(rc, 3)
+        self.assertIsNone((sp.load(sp.path("cache.json"), {}) or {}).get("claude"))  # override not persisted
         self.assertIn("size gate", out)
 
     def test_s_allowed_above_75(self):
