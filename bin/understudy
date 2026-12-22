@@ -26,8 +26,8 @@ TIERS = [  # (max Claude 5h used %, what to delegate); sizes S/M/L are defined i
     (101, "everything except decisions and final review"),
 ]
 DEFAULT_ROUTING = {
-    "gemini": {"code": "gemini-helium-high", "multistep": "gemini-4-neon-medium",
-               "review": "gemini-4-neon-medium", "longctx": "gemini-4-neon-medium",
+    "gemini": {"code": "gemini-helium-high", "multistep": "gemini-pro-orchestrator-neon",
+               "review": "gemini-4-neon-medium", "longctx": "gemini-helium-high",
                "bulk": "gemini-helium-medium", "media": "gemini-helium-medium"},
     "3p": {"code": "claude-opus-5-5-high", "multistep": "claude-opus-5-5-high",
            "review": "claude-opus-5-5-high", "longctx": "claude-sonnet-5-5-high",

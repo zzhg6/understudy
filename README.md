@@ -48,14 +48,14 @@ understudy status             # quotas, measured quota cost per model, last refr
 
 ## Kinds and default models
 
-| Kind | What it's for | Model |
+| Kind | What it's for | Gemini model |
 |---|---|---|
-| code | one scoped change with a done-check (feature, fix, tests) | Gemini Helium (high) |
-| multistep | a long job with dependent steps (refactor, migration, port) | Gemini 4 Neon (medium) |
-| review | read-only second opinion on a diff or files | Gemini 4 Neon (medium) |
-| longctx | read-only questions over files too big to grep | Gemini 4 Neon (medium) |
-| bulk | mechanical edits across many files | Gemini Helium (medium) |
-| media | audio, video or images to transcribe or summarize | Gemini Helium (medium) |
+| code | one scoped change with a done-check (feature, fix, tests) | Helium (high) |
+| multistep | a long job with dependent steps (refactor, migration, port) | Orchestrator (Neon plans, Helium executes) |
+| review | read-only second opinion on a diff or files | Neon (medium) |
+| longctx | read-only questions over files too big to grep | Helium (high) |
+| bulk | mechanical edits across many files | Helium (medium) |
+| media | audio, video or images to transcribe or summarize | Helium (medium) |
 
 Defaults come from the speed test below. Neon ties Carbon on intelligence indexes and runs about 2.5x faster for less, so Neon is the pick when a task needs more reasoning than Helium.
 

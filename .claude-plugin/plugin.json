@@ -1,6 +1,6 @@
 {
   "name": "understudy",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Your Claude Code usage decides what gets handed to Gemini (Antigravity CLI). Fast direct quota reads, size-based delegation tiers, daily background model refresh.",
   "author": {
     "name": "zzhg6"
