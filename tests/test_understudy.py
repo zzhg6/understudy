@@ -1,8 +1,8 @@
 import importlib.machinery, os, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-os.environ["SPILLOVER_HOME"] = tempfile.mkdtemp()
-sp = importlib.machinery.SourceFileLoader("sp", os.path.join(ROOT, "bin", "spillover")).load_module()
+os.environ["UNDERSTUDY_HOME"] = tempfile.mkdtemp()
+sp = importlib.machinery.SourceFileLoader("sp", os.path.join(ROOT, "bin", "understudy")).load_module()
 
 FULL = {"gemini": {"5h": {"left": 0.9}, "weekly": {"left": 0.9}}, "3p": {"5h": {"left": 1.0}, "weekly": {"left": 1.0}}}
 

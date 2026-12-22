@@ -1,68 +1,91 @@
-# spillover
+# understudy
 
 Your Claude Code usage decides what gets handed to Gemini.
 
-spillover is a Claude Code plugin for people who pay for both Claude and Google AI (Antigravity). Before a big task, Claude checks how much of its 5-hour limit you've used and how much Antigravity (`agy`) quota you have left. The more Claude you've burned, the more work spills over to Gemini. Claude still plans, and checks the result.
+understudy is a Claude Code plugin for people who pay for both Claude and Google AI (Antigravity). Before a task, Claude checks how much of its 5-hour limit you've used and how much Antigravity (`agy`) quota you have left. The more Claude you've burned, the more work goes to Gemini. Claude still plans, and checks the result.
+
+Tasks are sized by what Claude would need to do them alone:
+
+- S: up to 5 tool calls and about 2k output tokens. Never handed off, since the handoff costs more.
+- M: 6-20 tool calls, or about 2-8k output tokens.
+- L: more than that, or 3+ files / about 300+ new lines.
 
 | Claude 5h used | Handed to agy |
 |---|---|
-| < 30% | large well-defined tasks, reading too big to grep, audio/video, second-opinion reviews |
-| 30-50% | + medium tasks that have a test or other done-check |
-| 50-75% | + any scoped coding and codebase search |
+| < 30% | L tasks, reading too big to grep, audio/video, second-opinion reviews |
+| 30-50% | M and L tasks that have a test or other done-check |
+| 50-75% | M and L tasks, plus S codebase searches |
 | > 75% | everything except decisions and final review |
 
-When agy's Gemini pool drops under 20% for the 5-hour window, it switches to agy's Claude pool. When both are low, Claude does the work itself.
+When agy's Gemini pool drops under 20% for the 5-hour window, understudy switches to agy's Claude pool. When both are low, Claude does the work itself.
 
 ## Install
 
 You need macOS, Claude Code, Python 3 and the [Antigravity CLI](https://antigravity.google/docs/cli-using) signed in.
 
 ```sh
-claude plugin marketplace add zzhg6/spillover
-claude plugin install spillover@spillover
+claude plugin marketplace add zzhg6/understudy
+claude plugin install understudy@understudy
 ```
 
-Then, inside Claude Code, turn on the weekly model refresh:
+Then, inside Claude Code, turn on the daily model refresh:
 
 ```
-! spillover schedule on
+! understudy schedule on
 ```
 
 ## Use
 
-The skill tells Claude to run `spillover route` before large tasks, so normally you do nothing. You can also call it yourself:
+The skill tells Claude to run `understudy route` before medium and large tasks, so normally you do nothing. You can also call it yourself:
 
 ```sh
-spillover route              # claude5h=62% tier=2 | agy gemini5h=87% left | delegate: ... | pool=gemini ...
-spillover run code --dir . --check "pytest -q" "Implement X in foo.py ..."
-spillover status             # quotas, measured quota cost per model, last refresh
+understudy route              # claude5h=62% tier=2 | agy gemini5h=87% left | delegate: ... | pool=gemini ...
+understudy run code --size L --dir . --check "pytest -q" "Implement X in foo.py ..."
+understudy status             # quotas, measured quota cost per model, last refresh
 ```
 
-`run` calls `agy -p` headless and runs your check command. It prints one short JSON line with the changed files, diff stat, check result, tokens and quota used. The full output goes to `~/.spillover/runs/`.
+`run` calls `agy -p` headless and runs your check command. It prints one short JSON line with the changed files, diff stat, check result, tokens and quota used. The full output goes to `~/.understudy/runs/`.
 
-## Default routing
+## Kinds and default models
 
-| Kind | Model | Why |
+| Kind | What it's for | Model |
 |---|---|---|
-| code, review, longctx | Gemini 4 Neon (high) | ties Carbon on intelligence indexes, ~2.5x faster, cheaper |
-| plan | Orchestrator (Neon) | Neon plans and Helium executes, for long multi-step jobs |
-| shell | Gemini 4 Carbon (high) | best Terminal-Bench score |
-| bulk, media | Gemini Helium (medium) | fastest in our tests; xhigh costs as much as Neon |
+| code | one scoped change with a done-check (feature, fix, tests) | Gemini Helium (high) |
+| multistep | a long job with dependent steps (refactor, migration, port) | Gemini 4 Neon (medium) |
+| review | read-only second opinion on a diff or files | Gemini 4 Neon (medium) |
+| longctx | read-only questions over files too big to grep | Gemini 4 Neon (medium) |
+| bulk | mechanical edits across many files | Gemini Helium (medium) |
+| media | audio, video or images to transcribe or summarize | Gemini Helium (medium) |
 
-The weekly refresh runs through launchd at low priority. It replaces models that disappear from `agy models`. When a new Gemini family shows up, it scores it on a graded coding task and switches the bulk slot only if the new model is as accurate, faster and cheaper. It skips the week if your Gemini 5-hour quota is under 50%.
+Defaults come from the speed test below. Neon ties Carbon on intelligence indexes and runs about 2.5x faster for less, so Neon is the pick when a task needs more reasoning than Helium.
 
-## Results
+A launchd job checks models once a day at low priority. It replaces models that disappear from `agy models`. When a new Gemini family shows up, it scores it on a graded coding task and switches the bulk slot only if the new model is as accurate, faster and cheaper. It skips the day if your Gemini 5-hour quota is under 50%.
 
-Each task ran once through `claude -p` with Opus 5.5 as the main model, once alone and once with spillover (tier forced to 3). A hidden grader scored every run.
+## Does it save Claude usage?
 
-| Task | Claude alone | Claude + spillover | Gemini quota used |
+We ran four coding tasks through Opus 5.5 (`claude -p`) twice: once alone, and once with understudy handing the work to Gemini. A hidden grader scored each run. Each task ran once per setup.
+
+| Task | Claude alone (cost, time) | Claude + understudy (cost, time) | Gemini 5h quota used |
 |---|---|---|---|
-| Interpreter with tests (large) | $0.47, 14.6k output tokens, 107s | $0.34, 3.5k output tokens, 400s | 2.9% of 5h |
+| Interpreter with tests (large) | $0.47, 14.6k output tokens, 107s | $0.34, 3.5k output tokens, 400s | 2.9% |
 | `parse_duration` with tests | $0.13, 16s | $0.15, 119s | 1.4% |
 | Questions on a 6,000-line log | $0.15, 10s | $0.13, 73s | 0.8% |
 | Rename across 15 files | $0.09, 5s | $0.11, 31s | 0.2% |
 
-All eight runs passed every hidden check (26 of 26 on the interpreter). On the large task Claude spent 29% less and wrote 76% fewer tokens. It finished 4x later, but Claude can keep working while agy runs. On small tasks the handoff costs about as much as it saves, so the low tiers only hand off large work. Dollar figures are the API-equivalent cost that `claude -p` reports. Subscription limits also scale with tokens used.
+All eight runs passed every hidden check (26 of 26 on the interpreter). On the large task Claude spent 29% less and wrote 76% fewer tokens. It finished 4x later, but Claude can keep working while agy runs. On small tasks the handoff costs about as much as it saves, which is why S tasks stay with Claude. Dollar figures are the API-equivalent cost that `claude -p` reports. Subscription limits also scale with tokens used.
+
+### Which agy model is fastest
+
+That 400s run used Neon (high). We reran the interpreter task on agy alone with other models, same spec and grader:
+
+| agy model | Time | Tokens | Gemini 5h quota used | Hidden checks |
+|---|---|---|---|---|
+| Neon (high) | 368s | 144k | 2.9% | all passed |
+| Orchestrator (Neon) | 187s | 84k | 2.0% | all passed |
+| Neon (medium) | 133s | 58k | 1.4% | all passed |
+| Helium (high) | 82s | 93k | 1.0% | all passed |
+
+Helium (high) finished faster than Claude did alone (107s) and used a third of the quota, so it is now the default for `code`. Each model ran once; the daily refresh keeps checking.
 
 ## How it reads usage
 
@@ -72,6 +95,6 @@ All eight runs passed every hidden check (26 of 26 on the interpreter). On the l
 
 ## Caveats
 
-- Both endpoints are undocumented and reuse the CLIs' own login tokens, which is a terms-of-service grey area. Set `SPILLOVER_OFFICIAL=1` to use only `agy usage`. Claude's usage is then unknown and spillover stays on the lowest tier.
+- Both endpoints are undocumented and reuse the CLIs' own login tokens, which is a terms-of-service grey area. Set `UNDERSTUDY_OFFICIAL=1` to use only `agy usage`. Claude's usage is then unknown and understudy stays on the lowest tier.
 - In headless mode agy runs shell commands without asking. Delegate inside a git repo so you can review and revert.
 - Not affiliated with Anthropic or Google. MIT license.

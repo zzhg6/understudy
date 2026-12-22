@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
-"""spillover: let your Claude Code usage decide what gets handed to Gemini (agy).
+"""understudy: your Claude Code usage decides what gets handed to Gemini (agy).
 
-  spillover route [KIND]          one line: Claude tier, agy pool, model to use
-  spillover usage [--fresh]       both quotas as JSON
-  spillover run KIND [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-
-  spillover status                quotas, routing, learned cost per model
-  spillover refresh [--force]     weekly model check (run by the scheduler)
-  spillover schedule on|off       install/remove the background refresh job
+  understudy route [KIND]         one line: Claude tier, agy pool, model to use
+  understudy usage [--fresh]      both quotas as JSON
+  understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-
+  understudy status               quotas, routing, learned cost per model
+  understudy refresh [--force]    daily model check (run by the scheduler)
+  understudy schedule on|off      install/remove the background refresh job
+
+kinds: code multistep review longctx bulk media
 """
 import base64, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 
-HOME = os.path.expanduser(os.environ.get("SPILLOVER_HOME", "~/.spillover"))
+HOME = os.path.expanduser(os.environ.get("UNDERSTUDY_HOME", "~/.understudy"))
 HERE = os.path.dirname(os.path.realpath(__file__))
-KINDS = ("code", "plan", "shell", "longctx", "bulk", "review", "media")
+KINDS = ("code", "multistep", "review", "longctx", "bulk", "media")
 READONLY = ("longctx", "review", "media")
 TTL = {"claude": 180, "agy": 120}
 MIN_LEFT = {"5h": 0.20, "weekly": 0.05}
-TIERS = [  # (max Claude 5h used %, what to delegate)
-    (30, "only large well-defined tasks (many files/steps), reading too big to grep, media, 2nd-opinion reviews"),
-    (50, "those + medium scoped tasks with a done-check"),
-    (75, "those + any scoped coding and codebase search; you plan and review"),
+TIERS = [  # (max Claude 5h used %, what to delegate); sizes S/M/L are defined in the skill
+    (30, "L tasks, reading too big to grep, media, 2nd-opinion reviews"),
+    (50, "M and L tasks that have a done-check"),
+    (75, "M and L tasks, plus S codebase searches; you plan and review"),
     (101, "everything except decisions and final review"),
 ]
 DEFAULT_ROUTING = {
-    "gemini": {"code": "gemini-4-neon-high", "plan": "gemini-pro-orchestrator-neon",
-               "shell": "gemini-4-carbon-high", "longctx": "gemini-4-neon-high",
-               "bulk": "gemini-helium-medium", "review": "gemini-4-neon-high",
-               "media": "gemini-helium-medium"},
-    "3p": {"code": "claude-opus-5-5-high", "plan": "claude-opus-5-5-high",
-           "shell": "claude-opus-5-5-high", "longctx": "claude-sonnet-5-5-high",
-           "bulk": "claude-sonnet-5-5-medium", "review": "claude-opus-5-5-high", "media": None},
+    "gemini": {"code": "gemini-helium-high", "multistep": "gemini-4-neon-medium",
+               "review": "gemini-4-neon-medium", "longctx": "gemini-4-neon-medium",
+               "bulk": "gemini-helium-medium", "media": "gemini-helium-medium"},
+    "3p": {"code": "claude-opus-5-5-high", "multistep": "claude-opus-5-5-high",
+           "review": "claude-opus-5-5-high", "longctx": "claude-sonnet-5-5-high",
+           "bulk": "claude-sonnet-5-5-medium", "media": None},
 }
 
 
@@ -126,17 +127,17 @@ def parse_claude(d):
 
 
 def fetch_claude():
-    if os.environ.get("SPILLOVER_CLAUDE_5H"):  # manual override / tests
-        return {"5h": {"used": float(os.environ["SPILLOVER_CLAUDE_5H"]), "resets": None}, "src": "env"}
-    if os.environ.get("SPILLOVER_OFFICIAL"):
-        return {"err": "SPILLOVER_OFFICIAL set: Claude endpoint disabled"}
+    if os.environ.get("UNDERSTUDY_CLAUDE_5H"):  # manual override / tests
+        return {"5h": {"used": float(os.environ["UNDERSTUDY_CLAUDE_5H"]), "resets": None}, "src": "env"}
+    if os.environ.get("UNDERSTUDY_OFFICIAL"):
+        return {"err": "UNDERSTUDY_OFFICIAL set: Claude endpoint disabled"}
     tok, err = claude_token()
     if not tok:
         return {"err": err}
     try:
         d = http("https://api.anthropic.com/api/oauth/usage",
                  {"Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20",
-                  "Accept": "application/json", "User-Agent": "spillover/0.1"})
+                  "Accept": "application/json", "User-Agent": "understudy/0.2"})
     except urllib.error.HTTPError as e:
         retry = int(e.headers.get("Retry-After") or 300) if e.code == 429 else 60
         return {"err": "HTTP %d" % e.code, "backoff_until": time.time() + retry}
@@ -216,7 +217,7 @@ def agy_cli():
 
 
 def fetch_agy(cache):
-    r, err = (None, "official mode") if os.environ.get("SPILLOVER_OFFICIAL") else agy_direct(cache)
+    r, err = (None, "official mode") if os.environ.get("UNDERSTUDY_OFFICIAL") else agy_direct(cache)
     src = "rpc"
     if r is None:  # expired token etc.: the official CLI also refreshes the token for next time
         r, err2 = agy_cli()
@@ -233,7 +234,7 @@ def usage(fresh=False, only=None):
     fns = {"claude": fetch_claude, "agy": lambda: fetch_agy(cache)}
     def is_due(n):
         c = cache.get(n) or {}
-        if n == "claude" and os.environ.get("SPILLOVER_CLAUDE_5H"):
+        if n == "claude" and os.environ.get("UNDERSTUDY_CLAUDE_5H"):
             return True
         if (only and n not in only) or c.get("backoff_until", 0) > now:
             return False  # never hammer an endpoint that told us to back off
@@ -339,7 +340,7 @@ def changed_files(before, after, d):
     return sorted(k for k in a if b.get(k) != a[k]) + sorted("D " + k for k in b if k not in a), []
 
 
-def run(kind, prompt, d, model=None, timeout=1800, check=None):
+def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
     if kind not in KINDS:
         sys.exit("kind must be one of: " + " ".join(KINDS))
     d = os.path.realpath(d)
@@ -371,7 +372,7 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None):
     after_left = (((after.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
     quota_pp = round(100 * (before_left - after_left), 2) if before_left is not None and after_left is not None else None
     rid = time.strftime("%Y%m%d-%H%M%S")
-    rec = {"id": rid, "kind": kind, "model": model, "pool": pool, "dir": d, "secs": secs,
+    rec = {"id": rid, "kind": kind, "size": size, "model": model, "pool": pool, "dir": d, "secs": secs,
            "ok": res.get("status") == "SUCCESS" and rc == 0, "tokens": (res.get("usage") or {}).get("total_tokens"),
            "quota_pp": quota_pp, "conversation_id": res.get("conversation_id"), "changed": files[:50], "check": chk}
     save(path("runs", rid + ".json"), dict(rec, prompt=prompt, response=res.get("response"), stderr=err[-4000:]))
@@ -418,7 +419,7 @@ def grade(d):
 
 
 def eval_model(model):
-    d = tempfile.mkdtemp(prefix="spillover-eval-")
+    d = tempfile.mkdtemp(prefix="understudy-eval-")
     before = (usage(fresh=True, only=("agy",)).get("agy") or {})
     pool = "3p" if model.startswith("claude") else "gemini"
     t0 = time.time()
@@ -443,12 +444,12 @@ def base(model):
 
 def refresh(force=False):
     st = load(path("models.json"), {"seen": [], "evals": {}, "last": 0})
-    if not force and time.time() - st.get("last", 0) < 6.5 * 86400:
+    if not force and time.time() - st.get("last", 0) < 20 * 3600:
         return 0
     log = lambda m: print(time.strftime("%Y-%m-%d %H:%M ") + m, flush=True)
     a = usage(fresh=True, only=("agy",)).get("agy") or {}
     if ((a.get("gemini") or {}).get("5h") or {}).get("left", 0) < 0.5:
-        log("skip: Gemini 5h quota under 50%, will retry tomorrow")
+        log("skip: Gemini 5h quota under 50%, will retry at the next check")
         return 0
     rc, out, _ = sh([agy_bin(), "models"], timeout=60)
     models = [l.split("\t")[0].strip() for l in out.splitlines() if "\t" in l]
@@ -499,7 +500,7 @@ def refresh(force=False):
 
 
 # ---------- schedule ----------
-LABEL = "dev.spillover.refresh"
+LABEL = "dev.understudy.refresh"
 PLIST = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
 
 
@@ -514,7 +515,7 @@ def schedule(on):
         print("background refresh off")
         return 0
     os.makedirs(path("bin"), exist_ok=True)
-    stable = path("bin", "spillover")  # survives plugin updates; re-synced on every call
+    stable = path("bin", "understudy")  # survives plugin updates; re-synced on every call
     shutil.copy2(os.path.realpath(__file__), stable)
     envpath = ":".join([os.path.dirname(agy_bin()), "/usr/bin", "/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"])
     plist = """<?xml version="1.0" encoding="UTF-8"?>
@@ -526,7 +527,7 @@ def schedule(on):
 <key>ProcessType</key><string>Background</string>
 <key>LowPriorityIO</key><true/>
 <key>Nice</key><integer>10</integer>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>{envpath}</string><key>SPILLOVER_HOME</key><string>{home}</string></dict>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{envpath}</string><key>UNDERSTUDY_HOME</key><string>{home}</string></dict>
 <key>StandardOutPath</key><string>{logf}</string><key>StandardErrorPath</key><string>{logf}</string>
 </dict></plist>
 """.format(label=LABEL, prog=stable, envpath=envpath, home=HOME, logf=path("refresh.log"))
@@ -534,12 +535,12 @@ def schedule(on):
     with open(PLIST, "w") as f:
         f.write(plist)
     rc, _, err = sh(["launchctl", "load", PLIST])
-    print("background refresh on: daily check, re-evaluates models weekly (low priority). log: %s" % path("refresh.log") if rc == 0 else "launchctl failed: " + err)
+    print("background refresh on: checks models daily at low priority. log: %s" % path("refresh.log") if rc == 0 else "launchctl failed: " + err)
     return rc
 
 
 def sync_stable_copy():
-    stable, me = path("bin", "spillover"), os.path.realpath(__file__)
+    stable, me = path("bin", "understudy"), os.path.realpath(__file__)
     if os.path.exists(stable) and stable != me:
         try:
             if os.path.getsize(stable) != os.path.getsize(me) or os.path.getmtime(stable) < os.path.getmtime(me):
@@ -583,9 +584,9 @@ def main(argv):
         print(route_line(usage(fresh="--fresh" in rest), next((a for a in rest if a in KINDS), None)))
         return 0
     if cmd == "run":
-        opts, words, i = {"--dir": os.getcwd(), "--model": None, "--timeout": "1800", "--check": None}, [], 1
+        opts, words, i = {"--dir": os.getcwd(), "--model": None, "--timeout": "1800", "--check": None, "--size": None}, [], 1
         if not rest:
-            sys.exit("usage: spillover run KIND [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-")
+            sys.exit("usage: understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-")
         while i < len(rest):
             if rest[i] in opts and i + 1 < len(rest):
                 opts[rest[i]] = rest[i + 1]
@@ -596,7 +597,7 @@ def main(argv):
         prompt = sys.stdin.read() if words == ["-"] else " ".join(words)
         if not prompt.strip():
             sys.exit("empty prompt")
-        return run(rest[0], prompt, opts["--dir"], opts["--model"], int(opts["--timeout"]), opts["--check"])
+        return run(rest[0], prompt, opts["--dir"], opts["--model"], int(opts["--timeout"]), opts["--check"], opts["--size"])
     if cmd == "status":
         return status()
     if cmd == "refresh":

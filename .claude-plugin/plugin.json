@@ -1,11 +1,11 @@
 {
-  "name": "spillover",
-  "version": "0.1.0",
-  "description": "Your Claude Code usage decides what gets handed to Gemini (Antigravity CLI). Fast direct quota reads, tiered delegation, weekly background model refresh.",
+  "name": "understudy",
+  "version": "0.2.0",
+  "description": "Your Claude Code usage decides what gets handed to Gemini (Antigravity CLI). Fast direct quota reads, size-based delegation tiers, daily background model refresh.",
   "author": {
     "name": "zzhg6"
   },
-  "homepage": "https://github.com/zzhg6/spillover",
+  "homepage": "https://github.com/zzhg6/understudy",
   "license": "MIT",
   "keywords": [
     "antigravity",
