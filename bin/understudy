@@ -22,12 +22,12 @@ MIN_LEFT = {"5h": 0.20, "weekly": 0.05}
 TIERS = [  # (max Claude 5h used %, what to delegate); sizes S/M/L are defined in the skill
     (30, "L tasks, reading too big to grep, media, 2nd-opinion reviews"),
     (50, "M and L tasks that have a done-check"),
-    (75, "M and L tasks, plus S codebase searches; you plan and review"),
-    (101, "everything except decisions and final review"),
+    (75, "M and L tasks; you plan and review"),
+    (101, "everything incl. S tasks, except decisions and final review"),
 ]
 DEFAULT_ROUTING = {
     "gemini": {"code": "gemini-helium-high", "multistep": "gemini-pro-orchestrator-neon",
-               "review": "gemini-4-neon-medium", "longctx": "gemini-helium-high",
+               "review": "gemini-helium-high", "longctx": "gemini-helium-high",
                "bulk": "gemini-helium-medium", "media": "gemini-helium-medium"},
     "3p": {"code": "claude-opus-5-5-high", "multistep": "claude-opus-5-5-high",
            "review": "claude-opus-5-5-high", "longctx": "claude-sonnet-5-5-high",
@@ -344,6 +344,11 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
     if kind not in KINDS:
         sys.exit("kind must be one of: " + " ".join(KINDS))
     d = os.path.realpath(d)
+    if size == "S" and not model:  # S tasks only pay off when Claude is nearly out
+        cu = usage(only=("claude",))
+        if tier(((cu.get("claude") or {}).get("5h") or {}).get("used")) < len(TIERS) - 1:
+            print(json.dumps({"ok": False, "error": "size gate: S tasks stay with Claude below %d%% 5h use; do it yourself" % TIERS[-2][0], "route": route_line(cu, kind)}))
+            return 3
     u = usage(fresh=True, only=("agy",))
     pool = choose_pool(u.get("agy") or {}, kind)
     if not model and pool is None:
@@ -379,7 +384,7 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
     with open(path("log.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
     resp = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"\1", res.get("response") or "")  # drop long file:// links
-    brief = dict(rec, diffstat=" ".join(stat), response=resp[:2500] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > 2500 else ""))
+    brief = dict(rec, diffstat=" ".join(stat), response=resp[:1200] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > 1200 else ""))
     brief.pop("dir")
     print(json.dumps(brief))
     return 0 if rec["ok"] and (chk is None or chk["exit"] == 0) else 1

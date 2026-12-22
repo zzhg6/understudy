@@ -14,8 +14,8 @@ Tasks are sized by what Claude would need to do them alone:
 |---|---|
 | < 30% | L tasks, reading too big to grep, audio/video, second-opinion reviews |
 | 30-50% | M and L tasks that have a test or other done-check |
-| 50-75% | M and L tasks, plus S codebase searches |
-| > 75% | everything except decisions and final review |
+| 50-75% | M and L tasks |
+| > 75% | everything, S tasks included, except decisions and final review |
 
 When agy's Gemini pool drops under 20% for the 5-hour window, understudy switches to agy's Claude pool. When both are low, Claude does the work itself.
 
@@ -52,12 +52,12 @@ understudy status             # quotas, measured quota cost per model, last refr
 |---|---|---|
 | code | one scoped change with a done-check (feature, fix, tests) | Helium (high) |
 | multistep | a long job with dependent steps (refactor, migration, port) | Orchestrator (Neon plans, Helium executes) |
-| review | read-only second opinion on a diff or files | Neon (medium) |
+| review | read-only second opinion on a diff or files | Helium (high) |
 | longctx | read-only questions over files too big to grep | Helium (high) |
 | bulk | mechanical edits across many files | Helium (medium) |
 | media | audio, video or images to transcribe or summarize | Helium (medium) |
 
-Defaults come from the speed test below. Neon ties Carbon on intelligence indexes and runs about 2.5x faster for less, so Neon is the pick when a task needs more reasoning than Helium.
+Defaults come from the speed test below. Neon ties Carbon on intelligence indexes and runs about 2.5x faster for less, so Neon does the planning inside Orchestrator for `multistep`. Every other kind runs on Helium.
 
 A launchd job checks models once a day at low priority. It replaces models that disappear from `agy models`. When a new Gemini family shows up, it scores it on a graded coding task and switches the bulk slot only if the new model is as accurate, faster and cheaper. It skips the day if your Gemini 5-hour quota is under 50%.
 
@@ -72,7 +72,7 @@ We ran four coding tasks through Opus 5.5 (`claude -p`) twice: once alone, and o
 | Questions on a 6,000-line log | $0.15, 10s | $0.13, 73s | 0.8% |
 | Rename across 15 files | $0.09, 5s | $0.11, 31s | 0.2% |
 
-All eight runs passed every hidden check (26 of 26 on the interpreter). On the large task Claude spent 29% less and wrote 76% fewer tokens. It finished 4x later, but Claude can keep working while agy runs. On small tasks the handoff costs about as much as it saves, which is why S tasks stay with Claude. Dollar figures are the API-equivalent cost that `claude -p` reports. Subscription limits also scale with tokens used.
+All eight runs passed every hidden check (26 of 26 on the interpreter). On the large task Claude spent 29% less and wrote 76% fewer tokens. It finished 4x later, but Claude can keep working while agy runs. On small tasks the handoff costs about as much as it saves, which is why S tasks stay with Claude until its 5h use passes 75%. Dollar figures are the API-equivalent cost that `claude -p` reports. Subscription limits also scale with tokens used.
 
 ### Which agy model is fastest
 
@@ -85,7 +85,7 @@ That 400s run used Neon (high). We reran the interpreter task on agy alone with 
 | Neon (medium) | 133s | 58k | 1.4% | all passed |
 | Helium (high) | 82s | 93k | 1.0% | all passed |
 
-Helium (high) finished faster than Claude did alone (107s) and used a third of the quota, so it is now the default for `code`. Each model ran once; the daily refresh keeps checking.
+Helium (high) finished faster than Claude did alone (107s) and used a third of the quota, so it is now the default for `code`, `review` and `longctx`. Each model ran once; the daily refresh keeps checking.
 
 ## How it reads usage
 

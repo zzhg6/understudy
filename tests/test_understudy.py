@@ -58,6 +58,31 @@ class Route(unittest.TestCase):
         self.assertIn("KEEP", line)
 
 
+class SizeGate(unittest.TestCase):
+    def _run(self, used):
+        import io, contextlib
+        os.environ["UNDERSTUDY_CLAUDE_5H"] = str(used)
+        real, sp.usage = sp.usage, lambda fresh=False, only=None: (
+            real(only=only) if only == ("claude",) else {"agy": {}})  # agy empty -> quota gate, never runs agy
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = sp.run("code", "x", tempfile.mkdtemp(), size="S")
+        finally:
+            sp.usage = real
+            del os.environ["UNDERSTUDY_CLAUDE_5H"]
+        return rc, out.getvalue()
+
+    def test_s_refused_below_75(self):
+        rc, out = self._run(60)
+        self.assertEqual(rc, 3)
+        self.assertIn("size gate", out)
+
+    def test_s_allowed_above_75(self):
+        rc, out = self._run(80)
+        self.assertNotIn("size gate", out)
+
+
 class Eval(unittest.TestCase):
     def test_grader_scores_reference(self):
         d = tempfile.mkdtemp()

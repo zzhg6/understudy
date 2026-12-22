@@ -4,7 +4,7 @@ description: Decide whether to hand a task to Gemini via the Antigravity CLI (ag
 allowed-tools: Bash(understudy:*)
 ---
 Size a task by what it would take you alone:
-- S: up to 5 tool calls and about 2k output tokens. Handing it off costs more than it saves.
+- S: up to 5 tool calls and about 2k output tokens. Keep it unless your 5h use is over 75% (`run --size S` refuses below that).
 - M: 6-20 tool calls, or about 2-8k output tokens.
 - L: more than that, or 3+ files / about 300+ new lines.
 
@@ -20,4 +20,7 @@ Kinds:
 2. If the task qualifies, write one self-contained brief (goal, exact files, constraints) and run it (Bash `run_in_background: true` in interactive sessions):
    `understudy run <kind> --size <S|M|L> --dir <repo> --check "<test command>" "<brief>"`
 3. Tell the user one line: `→ agy <model>: <task>`. Keep working meanwhile.
-4. The result JSON has `check.exit`, `changed` and `diffstat`. If the check passed, skim the diff of risky files only. If it failed, fix it or re-run with the error. Exit 3 means the quota gate said no: do it yourself.
+4. Review light. The result JSON has `check.exit`, `changed` and `diffstat`.
+   - Check passed: trust it. Read only `diffstat` and `changed`. Open a file only if it touches auth, secrets, migrations, deletions or files outside the brief.
+   - Check failed, or no check: read the diff, then fix it yourself or re-run with the error.
+   - Exit 3: a quota or size gate said no. Do it yourself.
