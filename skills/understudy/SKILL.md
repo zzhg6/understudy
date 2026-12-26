@@ -19,8 +19,10 @@ Kinds:
 1. `understudy route` prints your Claude 5h usage, the tier and what to hand off at that tier.
 2. If the task qualifies, write one self-contained brief (goal, exact files, constraints) and run it (Bash `run_in_background: true` in interactive sessions):
    `understudy run <kind> --size <S|M|L> --dir <repo> --check "<test command>" "<brief>"`
+   For review, longctx and media leave `--check` out, never pass `true`: the answer is the result, so read it.
 3. Tell the user one line: `→ agy <model>: <task>`. Keep working meanwhile.
 4. Review light. The result JSON has `check.exit`, `changed` and `diffstat`.
    - Check passed: trust it. Read only `diffstat` and `changed`. Open a file only if it touches auth, secrets, migrations, deletions or files outside the brief.
-   - Check failed, or no check: read the diff, then fix it yourself or re-run with the error.
-   - Exit 3: a quota or size gate said no. Do it yourself.
+   - `ok` false: the job is not done, whatever the check says.
+   - Check failed, or `check` is null on a job that edits files: read the diff, then fix it yourself or re-run with the error.
+   - Exit 3: a quota or size gate said no. If the error says other runs reserved the quota, retry when one of them finishes. Otherwise do it yourself.

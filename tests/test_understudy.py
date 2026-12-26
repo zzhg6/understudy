@@ -1,4 +1,4 @@
-import importlib.machinery, os, sys, tempfile, unittest
+import contextlib, importlib.machinery, io, json, os, subprocess, sys, tempfile, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["UNDERSTUDY_HOME"] = tempfile.mkdtemp()
@@ -82,6 +82,164 @@ class SizeGate(unittest.TestCase):
     def test_s_allowed_above_75(self):
         rc, out = self._run(80)
         self.assertNotIn("size gate", out)
+
+
+FAKE_AGY = """#!/usr/bin/env python3
+import json, os, sys, time
+if sys.argv[1] == "usage":
+    left = json.loads(os.environ["FAKE_LEFT"])
+    print(json.dumps({"command": {"data": {"groups": [
+        {"name": n, "buckets": [{"window": w, "remaining_fraction": f} for w in ("5h", "weekly")]} for n, f in left.items()]}}}))
+else:
+    time.sleep(float(os.environ.get("FAKE_SECS", "0")))
+    print(json.dumps({"status": "SUCCESS", "response": os.environ.get("FAKE_ANSWER", "done"), "usage": {"total_tokens": 100}}))
+"""
+
+
+class Run(unittest.TestCase):
+    """The real program in its own process, with a stand-in for agy. No network, no Keychain."""
+    def setUp(self):
+        self.home, self.dir, bin_ = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(bin_, "agy"), "w") as f:
+            f.write(FAKE_AGY)
+        os.chmod(f.name, 0o755)
+        self.env = dict(os.environ, UNDERSTUDY_HOME=self.home, UNDERSTUDY_OFFICIAL="1", PATH=bin_ + ":" + os.environ["PATH"],
+                        FAKE_LEFT=json.dumps({"Gemini Models": 0.9, "Claude and GPT models": 0.9}))
+
+    def start(self, kind, *opts, **env):
+        return subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "understudy"), "run", kind, "--dir", self.dir, *opts, "x"],
+                                env=dict(self.env, **env), stdout=subprocess.PIPE, text=True)
+
+    def finish(self, p):
+        out = p.communicate(timeout=60)[0]
+        return p.returncode, json.loads(out)
+
+    def test_noop_check_is_not_reported_as_a_check(self):
+        for noop in ("true", " : ", "exit 0", "/usr/bin/true"):
+            rc, r = self.finish(self.start("review", "--check", noop))
+            self.assertEqual((rc, r["ok"], r["check"]), (0, True, None), noop)
+
+    def test_real_check_still_decides(self):
+        rc, r = self.finish(self.start("code", "--check", "true && exit 7"))
+        self.assertEqual((rc, r["check"]["exit"]), (1, 7))
+
+    def test_run_without_an_answer_is_not_ok(self):
+        rc, r = self.finish(self.start("review", FAKE_ANSWER=" "))
+        self.assertEqual((rc, r["ok"]), (1, False))
+
+    def test_named_model_is_measured_on_its_own_pool(self):
+        self.assertEqual(self.finish(self.start("code", "--model", "gemini-helium-high"))[1]["pool"], "gemini")
+        self.assertEqual(self.finish(self.start("code", "--model", "claude-opus-5-5-high"))[1]["pool"], "3p")
+
+    def test_says_how_many_runs_shared_the_quota_reading(self):
+        long, short = self.start("code", FAKE_SECS="3"), self.start("code", FAKE_SECS="1.5")
+        other_pool = self.start("code", "--model", "claude-opus-5-5-high", FAKE_SECS="1.5")
+        got = [self.finish(p)[1]["quota_shared_with"] for p in (short, long, other_pool)]
+        self.assertEqual(got, [1, 1, 0])  # short ends while long still runs; long sees short in the log
+        self.assertEqual(self.finish(self.start("code"))[1]["quota_shared_with"], 0)
+
+    def wait_until_running(self, p):
+        for _ in range(200):
+            if os.path.exists(os.path.join(self.home, "active", str(p.pid))):
+                return
+            time.sleep(0.05)
+        self.fail("run did not start")
+
+    def left(self, gemini, other=0.9):
+        self.env["FAKE_LEFT"] = json.dumps({"Gemini Models": gemini, "Claude and GPT models": other})
+
+    def test_run_waits_its_turn_when_another_holds_the_quota(self):
+        self.left(0.35)  # a run without history reserves 10%, and 20% must stay
+        first = self.start("code", FAKE_SECS="3")
+        self.wait_until_running(first)
+        rc, r = self.finish(self.start("code"))
+        self.assertEqual((rc, r["ok"]), (3, False))
+        self.assertIn("reserved", r["error"])
+        self.assertEqual(self.finish(self.start("code", "--model", "claude-opus-5-5-high"))[0], 0)  # other pool is free
+        self.assertEqual(self.finish(first)[0], 0)
+        self.assertEqual(self.finish(self.start("code"))[0], 0)
+
+    def test_simultaneous_starts_cannot_overbook(self):
+        self.left(0.45)
+        codes = [self.finish(p)[0] for p in [self.start("code", FAKE_SECS="4") for _ in range(6)]]
+        self.assertEqual(sorted(codes), [0, 0, 3, 3, 3, 3])
+
+    def test_named_model_cannot_skip_the_quota_gate(self):
+        self.left(0.1)
+        self.assertEqual(self.finish(self.start("code", "--model", "gemini-helium-high"))[0], 3)
+
+    def test_named_model_still_runs_when_quota_is_unreadable(self):
+        self.env["FAKE_LEFT"] = "{}"
+        self.assertEqual(self.finish(self.start("code", "--model", "gemini-helium-high"))[0], 0)
+
+    def test_killed_run_holds_nothing(self):
+        self.left(0.35)
+        p = self.start("code", FAKE_SECS="5")
+        self.wait_until_running(p)
+        p.kill()
+        p.communicate()
+        self.assertEqual(self.finish(self.start("code"))[1]["quota_shared_with"], 0)
+
+
+def row(start, end, tokens, pp, model="gemini-helium-high", pool="gemini"):
+    return {"id": "x", "window": [start, end], "secs": end - start, "tokens": tokens, "quota_pp": pp, "model": model, "pool": pool}
+
+
+class QuotaCost(unittest.TestCase):
+    def test_run_alone_pays_the_whole_reading(self):
+        a, later = row(0, 100, 500, 4.0), row(100, 200, 500, 4.0)
+        self.assertEqual(sp.quota_cost(a, [a, later]), 4.0)
+
+    def test_overlapping_runs_split_the_reading_by_tokens(self):
+        a, b = row(0, 100, 100, 8.0), row(0, 100, 300, 8.0)
+        self.assertEqual([sp.quota_cost(r, [a, b]) for r in (a, b)], [2.0, 6.0])
+
+    def test_partial_overlap_counts_only_the_shared_part(self):
+        a, b = row(0, 100, 100, 6.0), row(50, 150, 400, 9.0)  # half of b's tokens fall inside a: 100 of 300
+        self.assertAlmostEqual(sp.quota_cost(a, [a, b]), 2.0)
+
+    def test_other_pool_does_not_share(self):
+        a, b = row(0, 100, 100, 6.0), row(0, 100, 900, 50.0, "claude-opus-5-5-high", "3p")
+        self.assertEqual(sp.quota_cost(a, [a, b]), 6.0)
+
+    def test_old_reading_from_the_wrong_pool_is_unknown(self):
+        a = row(0, 100, 100, 0.0, "gemini-helium-high", "3p")
+        self.assertIsNone(sp.quota_cost(a, [a]))
+
+    def test_old_log_lines_get_their_window_from_id_and_secs(self):
+        a, b = [{"id": i, "secs": 60, "tokens": 100, "quota_pp": 5.0, "model": "gemini-helium-high", "pool": "gemini"}
+                for i in ("20261226-120000", "20261226-120000")]
+        self.assertEqual(sp.quota_cost(a, [a, b]), 2.5)
+
+    def guess(self, model, costs, ok=True):
+        rows = [dict(row(i * 100, i * 100 + 50, 100, c, model, sp.pool_of(model)), kind="code", ok=ok) for i, c in enumerate(costs)]
+        return sp.expected_cost(model, "code", rows)
+
+    def test_expected_cost_without_enough_history_is_a_careful_default(self):
+        self.assertEqual(self.guess("gemini-helium-high", []), 10)
+        self.assertEqual(self.guess("claude-opus-5-5-high", []), 30)
+        self.assertEqual(self.guess("gemini-helium-high", [0.1, 0.2]), 10)
+        self.assertEqual(self.guess("gemini-pro-orchestrator-neon", [40.0]), 40.0)
+
+    def test_expected_cost_is_near_the_top_of_past_runs(self):
+        self.assertEqual(self.guess("gemini-helium-high", [3.0, 1.0, 2.0, 5.0, 4.0]), 5.0)
+
+    def test_expected_cost_ignores_crashed_runs(self):
+        self.assertEqual(self.guess("claude-opus-5-5-high", [5.0, 5.0, 5.0], ok=False), 30)
+
+    def test_status_averages_the_split_cost(self):
+        rows = [row(0, 100, 100, 8.0), row(0, 100, 300, 8.0)]
+        with open(sp.path("log.jsonl"), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        real, sp.usage = sp.usage, lambda **k: {"agy": FULL}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                sp.status()
+        finally:
+            sp.usage = real
+            os.remove(sp.path("log.jsonl"))
+        self.assertIn("runs=2   avg ~4.00 pp", out.getvalue())
 
 
 class Eval(unittest.TestCase):

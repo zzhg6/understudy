@@ -10,7 +10,7 @@
 
 kinds: code multistep review longctx bulk media
 """
-import base64, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time
+import base64, contextlib, fcntl, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 
 HOME = os.path.expanduser(os.environ.get("UNDERSTUDY_HOME", "~/.understudy"))
@@ -18,7 +18,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 KINDS = ("code", "multistep", "review", "longctx", "bulk", "media")
 READONLY = ("longctx", "review", "media")
 TTL = {"claude": 180, "agy": 120}
+NOOP = re.compile(r"\s*(true|:|exit 0|/usr/bin/true|/bin/true)?\s*")  # a "check" that cannot fail proves nothing
 MIN_LEFT = {"5h": 0.20, "weekly": 0.05}
+GUESS_PP = {"gemini": 10, "3p": 30}  # what a run is expected to take of the 5h window until the log has enough runs
 TIERS = [  # (max Claude 5h used %, what to delegate); sizes S/M/L are defined in the skill
     (30, "L tasks, reading too big to grep, media, 2nd-opinion reviews"),
     (50, "M and L tasks that have a done-check"),
@@ -340,6 +342,97 @@ def changed_files(before, after, d):
     return sorted(k for k in a if b.get(k) != a[k]) + sorted("D " + k for k in b if k not in a), []
 
 
+def pool_of(model):
+    return "gemini" if model.startswith("gemini") else "3p"
+
+
+def window(r):
+    """When a run's two quota readings were taken. Older log lines only have the end (id) and secs."""
+    if r.get("window"):
+        return r["window"]
+    end = time.mktime(time.strptime(r["id"], "%Y%m%d-%H%M%S"))
+    return [end - r["secs"], end]
+
+
+def shared(r, runs):
+    """(other run, share of its time that fell inside r's window) for runs on the same pool."""
+    a, b = window(r)
+    for o in runs:
+        c, d = window(o)
+        both = min(b, d) - max(a, c)
+        if o is not r and both > 0 and pool_of(o["model"]) == pool_of(r["model"]):
+            yield o, both / (d - c)
+
+
+def quota_cost(r, runs):
+    """quota_pp is what the whole pool lost during r. Overlapping runs split it by tokens."""
+    if r.get("quota_pp") is None or not r.get("tokens") or r["pool"] != pool_of(r["model"]):
+        return None
+    return r["quota_pp"] * r["tokens"] / (r["tokens"] + sum((o.get("tokens") or 0) * part for o, part in shared(r, runs)))
+
+
+def read_log():
+    if not os.path.exists(path("log.jsonl")):
+        return []
+    with open(path("log.jsonl")) as f:
+        return [json.loads(l) for l in f]
+
+
+def expected_cost(model, kind, runs):
+    """Near the top of what recent finished runs cost. Crashed runs stopped early, so theirs says little."""
+    costs = [quota_cost(r, runs) for r in runs if r["ok"] and r["model"] == model and r["kind"] == kind]
+    costs = sorted([c for c in costs if c is not None][-20:])
+    if len(costs) < 3:
+        return max([GUESS_PP[pool_of(model)]] + costs)
+    return costs[int(0.8 * len(costs))]
+
+
+def running():
+    """Other runs in progress. Each holds a lock on its file in active/, so the file of a dead process is free."""
+    os.makedirs(path("active"), exist_ok=True)
+    out = []
+    for name in os.listdir(path("active")):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        with contextlib.suppress(FileNotFoundError), open(path("active", name)) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.remove(f.name)
+            except BlockingIOError:
+                out.append(json.load(f))
+    return out
+
+
+def reserve(kind, model, began):
+    """Pick pool and model and hold this run's expected quota: (usage, pool, model, held file, error)."""
+    os.makedirs(HOME, exist_ok=True)
+    with open(path("lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one start at a time, or two runs count on the same quota
+        u = usage(fresh=True, only=("agy",))
+        agy = u.get("agy") or {}
+        pool = pool_of(model) if model else choose_pool(agy, kind)
+        known = agy.get(pool)
+        if pool is None or (known and not pool_ok(known)):
+            return u, pool, model, None, "agy pools low; do it yourself"
+        model = model or routing()[pool][kind]
+        others = [r for r in running() if pool_of(r["model"]) == pool]
+        cost, held = expected_cost(model, kind, read_log()), sum(r["reserved"] for r in others)
+        if known:  # a named model may run when agy's quota cannot be read
+            left = 100 * known["5h"]["left"]
+            if left - held - cost < 100 * MIN_LEFT["5h"]:
+                return u, pool, model, None, (
+                    "%s has %.0f%% left, %.0f%% reserved by %d other runs, this run needs about %.0f%% and %.0f%% must stay; %s" % (
+                        pool, left, held, len(others), cost, 100 * MIN_LEFT["5h"],
+                        "retry when one finishes, or do it yourself" if others else "do it yourself"))
+        mine = path("active", str(os.getpid()))
+        f = open(mine + ".tmp", "w")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        json.dump({"model": model, "reserved": cost, "window": [began, began + 10 ** 9]}, f)  # end unknown yet
+        f.flush()
+        os.replace(f.name, mine)
+        return u, pool, model, f, None
+
+
 def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
     if kind not in KINDS:
         sys.exit("kind must be one of: " + " ".join(KINDS))
@@ -349,13 +442,11 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
         if tier(((cu.get("claude") or {}).get("5h") or {}).get("used")) < len(TIERS) - 1:
             print(json.dumps({"ok": False, "error": "size gate: S tasks stay with Claude below %d%% 5h use; do it yourself" % TIERS[-2][0], "route": route_line(cu, kind)}))
             return 3
-    u = usage(fresh=True, only=("agy",))
-    pool = choose_pool(u.get("agy") or {}, kind)
-    if not model and pool is None:
-        print(json.dumps({"ok": False, "error": "quota gate: agy pools low; do it yourself", "route": route_line(u, kind)}))
+    began = time.time()
+    u, pool, model, held, error = reserve(kind, model, began)
+    if error:
+        print(json.dumps({"ok": False, "error": "quota gate: " + error, "route": route_line(u, kind)}))
         return 3
-    model = model or routing()[pool][kind]
-    pool = pool or ("3p" if model.startswith("claude") else "gemini")
     before_left = (((u.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
     ro = "Do NOT modify any files; this is a read-only task. " if kind in READONLY else ""
     snap = snapshot(d)
@@ -370,22 +461,29 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
         res = {"status": "ERROR", "response": (out or err)[-2000:]}
     files, stat = changed_files(snap, snapshot(d), d)
     chk = None
-    if check:  # run the done-check here so the caller doesn't spend turns on it
+    if check and not NOOP.fullmatch(check):  # run the done-check here so the caller doesn't spend turns on it
         crc, cout, cerr = sh(["/bin/sh", "-c", check], timeout=600, cwd=d)
         chk = {"cmd": check, "exit": crc, "tail": "\n".join((cout + cerr).strip().splitlines()[-5:])}
     after = usage(fresh=True, only=("agy",))
     after_left = (((after.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
     quota_pp = round(100 * (before_left - after_left), 2) if before_left is not None and after_left is not None else None
+    ended = time.time()
     rid = time.strftime("%Y%m%d-%H%M%S")
+    answered = bool((res.get("response") or "").strip())  # agy can report SUCCESS and say nothing, e.g. when a tool was refused
     rec = {"id": rid, "kind": kind, "size": size, "model": model, "pool": pool, "dir": d, "secs": secs,
-           "ok": res.get("status") == "SUCCESS" and rc == 0, "tokens": (res.get("usage") or {}).get("total_tokens"),
-           "quota_pp": quota_pp, "conversation_id": res.get("conversation_id"), "changed": files[:50], "check": chk}
+           "ok": res.get("status") == "SUCCESS" and rc == 0 and answered, "tokens": (res.get("usage") or {}).get("total_tokens"),
+           "quota_pp": quota_pp, "conversation_id": res.get("conversation_id"), "changed": files[:50], "check": chk,
+           "window": [round(began, 1), round(ended, 1)]}
+    rec["quota_shared_with"] = len(list(shared(rec, read_log() + running())))
     save(path("runs", rid + ".json"), dict(rec, prompt=prompt, response=res.get("response"), stderr=err[-4000:]))
     with open(path("log.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
+    os.remove(path("active", str(os.getpid())))
+    held.close()
     resp = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"\1", res.get("response") or "")  # drop long file:// links
     brief = dict(rec, diffstat=" ".join(stat), response=resp[:1200] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > 1200 else ""))
     brief.pop("dir")
+    brief.pop("window")
     print(json.dumps(brief))
     return 0 if rec["ok"] and (chk is None or chk["exit"] == 0) else 1
 
@@ -558,13 +656,13 @@ def sync_stable_copy():
 def status():
     u = usage()
     print(route_line(u))
-    runs = [json.loads(l) for l in open(path("log.jsonl"))] if os.path.exists(path("log.jsonl")) else []
-    by = {}
+    runs, by = read_log(), {}
     for r in runs:
-        if r.get("quota_pp") is not None:
-            by.setdefault(r["model"], []).append(r)
+        cost = quota_cost(r, runs)
+        if cost is not None:
+            by.setdefault(r["model"], []).append((cost, r["secs"]))
     for m, rs in sorted(by.items()):
-        print("  %-30s runs=%-3d avg %.2f pp of 5h, %.0fs" % (m, len(rs), sum(r["quota_pp"] for r in rs) / len(rs), sum(r["secs"] for r in rs) / len(rs)))
+        print("  %-30s runs=%-3d avg ~%.2f pp of 5h, %.0fs" % (m, len(rs), sum(c for c, _ in rs) / len(rs), sum(s for _, s in rs) / len(rs)))
     st = load(path("models.json"), {})
     if st.get("last"):
         print("  last model refresh: %s; scheduler %s" % (time.strftime("%Y-%m-%d", time.localtime(st["last"])), "on" if os.path.exists(PLIST) else "off"))

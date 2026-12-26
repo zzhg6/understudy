@@ -19,6 +19,8 @@ Tasks are sized by what Claude would need to do them alone:
 
 When agy's Gemini pool drops under 20% for the 5-hour window, understudy switches to agy's Claude pool. When both are low, Claude does the work itself.
 
+Parallel runs reserve quota. Each run holds what it is expected to use, based on earlier runs of the same model and kind (10% for Gemini and 30% for the Claude pool until there are three). A run starts only if 20% of the 5-hour window would be left after all reservations. Otherwise it exits with code 3 and says why. This also applies when you name a model with `--model`.
+
 ## Install
 
 You need macOS, Claude Code, Python 3 and the [Antigravity CLI](https://antigravity.google/docs/cli-using) signed in.
@@ -45,6 +47,10 @@ understudy status             # quotas, measured quota cost per model, last refr
 ```
 
 `run` calls `agy -p` headless and runs your check command. It prints one short JSON line with the changed files, diff stat, check result, tokens and quota used. The full output goes to `~/.understudy/runs/`.
+
+- `ok` is false when agy fails or ends without an answer.
+- `check` is `null` when there was no check. A check that cannot fail, such as `true`, counts as none. Reviews usually have none: read the answer.
+- `quota_pp` is what the whole pool lost during the run. `quota_shared_with` says how many other runs overlapped and are included in it. `understudy status` splits such readings between the runs by tokens, so its averages are estimates (`~`).
 
 ## Kinds and default models
 
