@@ -46,10 +46,11 @@ understudy run code --size L --dir . --check "pytest -q" "Implement X in foo.py 
 understudy status             # quotas, measured quota cost per model, last refresh
 ```
 
-`run` calls `agy -p` headless and runs your check command. It prints one short JSON line with the changed files, diff stat, check result, tokens and quota used. The full output goes to `~/.understudy/runs/`.
+`run` calls `agy -p` headless and runs your check command. It prints one short JSON line with the changed files, diff stat, check result, tokens and quota used. The full output goes to `~/.understudy/runs/`. Answers of read-only kinds (review, longctx, media) are printed up to 25,000 characters, others up to 2,500.
 
 - `ok` is false when agy fails or ends without an answer.
 - `check` is `null` when there was no check. A check that cannot fail, such as `true`, counts as none. Reviews usually have none: read the answer.
+- Without quota, `run` stops with exit 3. With `--wait 300` it queues instead: it looks once a minute, for up to 300 minutes, and starts when the quota is back or another run has given its share free.
 - `quota_pp` is what the whole pool lost during the run. `quota_shared_with` says how many other runs overlapped and are included in it. `understudy status` splits such readings between the runs by tokens, so its averages are estimates (`~`).
 
 ## Kinds and default models
@@ -97,7 +98,7 @@ Helium (high) finished faster than Claude did alone (107s) and used a third of t
 
 - Claude: `GET api.anthropic.com/api/oauth/usage` with Claude Code's token from the macOS Keychain. ccstatusline and CodexBar read it the same way.
 - agy: the same `retrieveUserQuotaSummary` call that `agy usage` makes, with agy's own token. When that token has expired, it runs `agy usage --json` once, which also refreshes it.
-- Readings are cached for two to three minutes. A cached read takes 0.08s. A fresh read of both takes about 0.5s, against about 3s for `agy usage`. Nothing polls in the background.
+- Readings are cached for two to three minutes. A cached read takes 0.08s. A fresh read of both takes about 0.5s, against about 3s for `agy usage`. Nothing polls in the background, except a `run --wait` that you started.
 
 ## Caveats
 

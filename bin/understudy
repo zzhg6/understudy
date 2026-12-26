@@ -3,7 +3,8 @@
 
   understudy route [KIND]         one line: Claude tier, agy pool, model to use
   understudy usage [--fresh]      both quotas as JSON
-  understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-
+  understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S]
+                      [--wait MIN] PROMPT|-   (--wait: queue for quota up to MIN minutes instead of exit 3)
   understudy status               quotas, routing, learned cost per model
   understudy refresh [--force]    daily model check (run by the scheduler)
   understudy schedule on|off      install/remove the background refresh job
@@ -18,6 +19,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 KINDS = ("code", "multistep", "review", "longctx", "bulk", "media")
 READONLY = ("longctx", "review", "media")
 TTL = {"claude": 180, "agy": 120}
+POLL = float(os.environ.get("UNDERSTUDY_POLL", 60))  # seconds between looks at the quota for --wait
 NOOP = re.compile(r"\s*(true|:|exit 0|/usr/bin/true|/bin/true)?\s*")  # a "check" that cannot fail proves nothing
 MIN_LEFT = {"5h": 0.20, "weekly": 0.05}
 GUESS_PP = {"gemini": 10, "3p": 30}  # what a run is expected to take of the 5h window until the log has enough runs
@@ -313,7 +315,13 @@ def route_line(u, kind=None):
 # ---------- run ----------
 PREAMBLE = ("You are a delegated worker for another coding agent. Work only inside {dir}. "
             "Do not install global packages, push, or touch anything outside it. "
-            "{ro}Finish with a concise summary (max 150 words): what you did, files touched, how you verified it.\n\nTASK:\n")
+            "{end}\n\nTASK:\n")
+READ_ONLY = "Do NOT modify any files; this is a read-only task. "
+END = {"review": READ_ONLY + "Answer with the findings only, most severe first, one short entry each: file:line, what is wrong, "
+                 "your evidence, the smallest fix. No introduction, no praise, no repetition of the task. If there are none, reply: No findings.",
+       "longctx": READ_ONLY + "Answer only what is asked, with file:line for each claim.",
+       "media": READ_ONLY + "Answer only what is asked."}
+SUMMARY = "Finish with a concise summary (max 150 words): what you did, files touched, how you verified it."
 
 
 def snapshot(d):
@@ -433,7 +441,7 @@ def reserve(kind, model, began):
         return u, pool, model, f, None
 
 
-def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
+def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None, wait=0):
     if kind not in KINDS:
         sys.exit("kind must be one of: " + " ".join(KINDS))
     d = os.path.realpath(d)
@@ -442,16 +450,24 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
         if tier(((cu.get("claude") or {}).get("5h") or {}).get("used")) < len(TIERS) - 1:
             print(json.dumps({"ok": False, "error": "size gate: S tasks stay with Claude below %d%% 5h use; do it yourself" % TIERS[-2][0], "route": route_line(cu, kind)}))
             return 3
-    began = time.time()
-    u, pool, model, held, error = reserve(kind, model, began)
+    give_up, told = time.time() + 60 * wait, False
+    while True:
+        began = time.time()
+        u, pool, chosen, held, error = reserve(kind, model, began)
+        if not error or time.time() >= give_up or "err" in (u.get("agy") or {}):  # waiting does not make agy readable
+            break
+        if not told:
+            print("waiting up to %g min for quota: %s" % (wait, error), file=sys.stderr, flush=True)
+        told = True
+        time.sleep(max(0, min(POLL, give_up - time.time())))
+    model = chosen
     if error:
         print(json.dumps({"ok": False, "error": "quota gate: " + error, "route": route_line(u, kind)}))
         return 3
     before_left = (((u.get("agy") or {}).get(pool) or {}).get("5h") or {}).get("left")
-    ro = "Do NOT modify any files; this is a read-only task. " if kind in READONLY else ""
     snap = snapshot(d)
     t0 = time.time()
-    cmd = [agy_bin(), "-p", PREAMBLE.format(dir=d, ro=ro) + prompt, "--output-format", "json",
+    cmd = [agy_bin(), "-p", PREAMBLE.format(dir=d, end=END.get(kind, SUMMARY)) + prompt, "--output-format", "json",
            "--model", model, "--print-timeout", "%ds" % timeout]
     rc, out, err = sh(cmd, timeout=timeout + 60, cwd=d)
     secs = round(time.time() - t0, 1)
@@ -475,13 +491,14 @@ def run(kind, prompt, d, model=None, timeout=1800, check=None, size=None):
            "quota_pp": quota_pp, "conversation_id": res.get("conversation_id"), "changed": files[:50], "check": chk,
            "window": [round(began, 1), round(ended, 1)]}
     rec["quota_shared_with"] = len(list(shared(rec, read_log() + running())))
-    save(path("runs", rid + ".json"), dict(rec, prompt=prompt, response=res.get("response"), stderr=err[-4000:]))
+    resp = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"\1", res.get("response") or "")  # drop long file:// links
+    save(path("runs", rid + ".json"), dict(rec, prompt=prompt, response=resp, stderr=err[-4000:]))
     with open(path("log.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
     os.remove(path("active", str(os.getpid())))
     held.close()
-    resp = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"\1", res.get("response") or "")  # drop long file:// links
-    brief = dict(rec, diffstat=" ".join(stat), response=resp[:1200] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > 1200 else ""))
+    most = 25000 if kind in READONLY else 2500  # a read-only answer is the result: cutting it costs the caller another call
+    brief = dict(rec, diffstat=" ".join(stat), response=resp[:most] + (" …[full: %s]" % path("runs", rid + ".json") if len(resp) > most else ""))
     brief.pop("dir")
     brief.pop("window")
     print(json.dumps(brief))
@@ -687,9 +704,9 @@ def main(argv):
         print(route_line(usage(fresh="--fresh" in rest), next((a for a in rest if a in KINDS), None)))
         return 0
     if cmd == "run":
-        opts, words, i = {"--dir": os.getcwd(), "--model": None, "--timeout": "1800", "--check": None, "--size": None}, [], 1
+        opts, words, i = {"--dir": os.getcwd(), "--model": None, "--timeout": "1800", "--check": None, "--size": None, "--wait": "0"}, [], 1
         if not rest:
-            sys.exit("usage: understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S] PROMPT|-")
+            sys.exit("usage: understudy run KIND [--size S|M|L] [--dir D] [--check CMD] [--model M] [--timeout S] [--wait MIN] PROMPT|-")
         while i < len(rest):
             if rest[i] in opts and i + 1 < len(rest):
                 opts[rest[i]] = rest[i + 1]
@@ -700,7 +717,7 @@ def main(argv):
         prompt = sys.stdin.read() if words == ["-"] else " ".join(words)
         if not prompt.strip():
             sys.exit("empty prompt")
-        return run(rest[0], prompt, opts["--dir"], opts["--model"], int(opts["--timeout"]), opts["--check"], opts["--size"])
+        return run(rest[0], prompt, opts["--dir"], opts["--model"], int(opts["--timeout"]), opts["--check"], opts["--size"], float(opts["--wait"]))
     if cmd == "status":
         return status()
     if cmd == "refresh":

@@ -87,10 +87,14 @@ class SizeGate(unittest.TestCase):
 FAKE_AGY = """#!/usr/bin/env python3
 import json, os, sys, time
 if sys.argv[1] == "usage":
-    left = json.loads(os.environ["FAKE_LEFT"])
+    quota = os.environ.get("FAKE_LEFT_FILE")
+    left = json.loads(open(quota).read() if quota else os.environ["FAKE_LEFT"])
     print(json.dumps({"command": {"data": {"groups": [
         {"name": n, "buckets": [{"window": w, "remaining_fraction": f} for w in ("5h", "weekly")]} for n, f in left.items()]}}}))
 else:
+    if os.environ.get("FAKE_PROMPT_FILE"):
+        with open(os.environ["FAKE_PROMPT_FILE"], "w") as f:
+            f.write(sys.argv[sys.argv.index("-p") + 1])
     time.sleep(float(os.environ.get("FAKE_SECS", "0")))
     print(json.dumps({"status": "SUCCESS", "response": os.environ.get("FAKE_ANSWER", "done"), "usage": {"total_tokens": 100}}))
 """
@@ -103,7 +107,7 @@ class Run(unittest.TestCase):
         with open(os.path.join(bin_, "agy"), "w") as f:
             f.write(FAKE_AGY)
         os.chmod(f.name, 0o755)
-        self.env = dict(os.environ, UNDERSTUDY_HOME=self.home, UNDERSTUDY_OFFICIAL="1", PATH=bin_ + ":" + os.environ["PATH"],
+        self.env = dict(os.environ, UNDERSTUDY_HOME=self.home, UNDERSTUDY_OFFICIAL="1", UNDERSTUDY_POLL="0.3", PATH=bin_ + ":" + os.environ["PATH"],
                         FAKE_LEFT=json.dumps({"Gemini Models": 0.9, "Claude and GPT models": 0.9}))
 
     def start(self, kind, *opts, **env):
@@ -179,6 +183,85 @@ class Run(unittest.TestCase):
         p.kill()
         p.communicate()
         self.assertEqual(self.finish(self.start("code"))[1]["quota_shared_with"], 0)
+
+    def test_wait_starts_when_the_other_run_is_done(self):
+        self.left(0.35)
+        first = self.start("code", FAKE_SECS="2")
+        self.wait_until_running(first)
+        second = self.start("code", "--wait", "1")
+        self.assertEqual([self.finish(p)[0] for p in (first, second)], [0, 0])
+        with open(os.path.join(self.home, "log.jsonl")) as f:
+            a, b = [json.loads(l)["window"] for l in f]
+        self.assertGreaterEqual(b[0], a[1] - 1)  # the time spent waiting is not part of the run
+
+    def test_wait_starts_when_the_quota_is_back(self):
+        self.left(0.1)
+        quota = self.env["FAKE_LEFT_FILE"] = os.path.join(self.home, "left.json")
+        with open(quota, "w") as f:
+            f.write(self.env["FAKE_LEFT"])
+        p = self.start("code", "--model", "gemini-helium-high", "--wait", "1")
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        with open(quota + ".new", "w") as f:
+            json.dump({"Gemini Models": 0.9}, f)
+        os.replace(f.name, quota)
+        self.assertEqual(self.finish(p)[0], 0)
+
+    def test_wait_gives_up_after_its_time(self):
+        self.left(0.1, 0.1)
+        began = time.time()
+        rc, r = self.finish(self.start("code", "--wait", "0.03"))
+        self.assertGreaterEqual(time.time() - began, 1.8)
+        self.assertEqual((rc, r["ok"]), (3, False))
+        self.assertIn("quota gate", r["error"])
+
+    def test_does_not_wait_for_a_quota_it_cannot_read(self):
+        self.env["FAKE_LEFT"] = "{}"
+        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["HOME"] = self.home  # no agy anywhere
+        p = self.start("code", "--wait", "1")
+        self.addCleanup(p.kill)
+        self.assertEqual(p.wait(timeout=15), 3)
+        p.stdout.close()
+
+    def test_waiting_run_takes_whichever_pool_recovers(self):
+        self.left(0.1, 0.1)
+        quota = self.env["FAKE_LEFT_FILE"] = os.path.join(self.home, "left.json")
+        with open(quota, "w") as f:
+            f.write(self.env["FAKE_LEFT"])
+        p = self.start("code", "--wait", "1")
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        with open(quota + ".new", "w") as f:
+            json.dump({"Gemini Models": 0.1, "Claude and GPT models": 0.9}, f)
+        os.replace(f.name, quota)
+        rc, r = self.finish(p)
+        self.assertEqual((rc, r["pool"]), (0, "3p"))
+
+    def test_answer_of_a_readonly_run_is_not_cut(self):
+        answer = "finding " * 1000
+        for kind in ("review", "longctx"):
+            self.assertEqual(self.finish(self.start(kind, FAKE_ANSWER=answer))[1]["response"], answer)
+        cut = self.finish(self.start("code", FAKE_ANSWER=answer))[1]["response"]
+        self.assertLess(len(cut), 2700)
+        self.assertIn("[full: ", cut)
+
+    def test_saved_answer_has_no_file_links_either(self):
+        rid = self.finish(self.start("review", FAKE_ANSWER="see [a.cpp:7](file:///tmp/w/a.cpp#L7) and [b](https://x.org)"))[1]["id"]
+        with open(os.path.join(self.home, "runs", rid + ".json")) as f:
+            self.assertEqual(json.load(f)["response"], "see a.cpp:7 and [b](https://x.org)")
+
+    def test_review_is_asked_for_findings_not_for_a_150_word_summary(self):
+        asked = self.env["FAKE_PROMPT_FILE"] = os.path.join(self.home, "asked")
+        got = {}
+        for kind in ("review", "longctx", "code"):
+            self.finish(self.start(kind))
+            with open(asked) as f:
+                got[kind] = f.read()
+        self.assertIn("most severe first", got["review"])
+        self.assertIn("No findings", got["review"])  # an empty answer would count as a failed run
+        self.assertEqual(["150 words" in got[k] for k in ("review", "longctx", "code")], [False, False, True])
+        self.assertEqual(["Do NOT modify" in got[k] for k in ("review", "longctx", "code")], [True, True, False])
 
 
 def row(start, end, tokens, pp, model="gemini-helium-high", pool="gemini"):
